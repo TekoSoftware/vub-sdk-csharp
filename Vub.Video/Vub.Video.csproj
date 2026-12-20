@@ -13,7 +13,7 @@
     <Authors>Video Unique Booster</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <RepositoryUrl>https://github.com/TekoSoftware/vub-csharp</RepositoryUrl>
+    <RepositoryUrl>https://github.com/TekoSoftware/vub-sdk-csharp</RepositoryUrl>
   </PropertyGroup>
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="/" />
