@@ -13,17 +13,19 @@ using System.Text.Json.Nodes;
 
 namespace Vub.Video;
 
-/// <summary>Клиент одного ключа и одного проекта. Безопасен для одновременного использования из многих потоков.</summary>
+/// <summary>Клиент одного API-ключа и одного проекта. Безопасен для одновременного использования из многих потоков.</summary>
 public sealed class VubClient
 {
     public const string DefaultUrl = "https://cloud.videouniquebooster.com";
     public const string Reconnecting = "Переподключаюсь";
     // Сервер отвечает на опрос одного задания не чаще раза в 2 секунды: пауза между запросами хода не меньше.
     private static readonly TimeSpan MinPoll = TimeSpan.FromSeconds(2);
-    private const string Api = "/api/v1/video";
+    private const string Api = "/api/v1";
     private const int Batch = 100;
     private const int ConfirmRepeats = 60;
     private static readonly TimeSpan MaxServerPause = TimeSpan.FromSeconds(60);
+    // Пауза после отказа по пределу, если сервер не назвал срок.
+    private const double LimitPause = 60;
 
     private readonly string _key;
     private readonly string _root;
@@ -36,7 +38,7 @@ public sealed class VubClient
         var key = string.IsNullOrEmpty(options.Key) ? Environment.GetEnvironmentVariable("VUB_KEY") : options.Key;
         if (string.IsNullOrEmpty(key))
         {
-            throw new InvalidKeyException("no key: set Options.Key or VUB_KEY", "no_key");
+            throw new InvalidKeyException("no API key: set Options.Key or VUB_KEY", "no_key");
         }
         _key = key;
         _o = options;
@@ -108,7 +110,7 @@ public sealed class VubClient
     private async Task<(int Status, JsonNode Data)> Call(string method, string path, JsonNode? body, CancellationToken ct, int? attempts = null)
     {
         var limit = attempts ?? _o.MaxAttempts;
-        int lost = 0, waited = 0;
+        int lost = 0, broken = 0, waited = 0;
         while (true)
         {
             (int Status, double? Pause, JsonNode? Data) answer;
@@ -133,6 +135,13 @@ public sealed class VubClient
             if (answer.Status < 400)
             {
                 return (answer.Status, answer.Data ?? new JsonObject());
+            }
+            if (answer.Status == 500 && method == "GET" && broken + 1 < limit)
+            {
+                // Пауза с двух RetryDelay: задание сервер отвечает не чаще раза в 2 секунды.
+                broken++;
+                await Sleep(Backoff(broken + 1), ct).ConfigureAwait(false);
+                continue;
             }
             var error = Refusal(answer.Status, answer.Pause, answer.Data);
             var delay = ServerPause(error, waited);
@@ -214,9 +223,23 @@ public sealed class VubClient
         return null;
     }
 
+    /// <summary>Любая ошибка после выдачи номера задания несёт этот номер.</summary>
+    private static async Task<T> OfTask<T>(string task, Func<Task<T>> step)
+    {
+        try
+        {
+            return await step().ConfigureAwait(false);
+        }
+        catch (VubException failure)
+        {
+            failure.TaskId ??= task;
+            throw;
+        }
+    }
+
     // --- шаги -------------------------------------------------------------------------------------------------
 
-    /// <summary>Свободные кредиты и остаток суточного предела ключа (Remaining; null - предела нет).</summary>
+    /// <summary>Свободные кредиты и остаток суточного предела API-ключа (Remaining; null - предела нет).</summary>
     public async Task<Balance> BalanceAsync(CancellationToken ct = default)
     {
         var (_, d) = await Call("GET", "/balance", null, ct).ConfigureAwait(false);
@@ -233,12 +256,10 @@ public sealed class VubClient
         var names = extra.Keys.Order(StringComparer.Ordinal).ToList();
         var sources = new List<(string Name, string Path)> { ("video", file) };
         sources.AddRange(names.Select(name => (name, extra[name])));
+        // До первого запроса: нечитаемый файл не заводит задание и не выдаётся за обрыв связи.
         foreach (var (name, path) in sources)
         {
-            if (!File.Exists(path))
-            {
-                throw new FileRejectedException("file not found: " + path, "file_missing", null, name);
-            }
+            CheckSource(name, path);
         }
         var body = new JsonObject { ["project"] = options?.Project ?? _project };
         if (names.Count > 0)
@@ -246,11 +267,15 @@ public sealed class VubClient
             body["files"] = new JsonArray(names.Select(n => (JsonNode)JsonValue.Create(n)!).ToArray());
         }
         var data = await Issue(body, options?.OnProgress, ct).ConfigureAwait(false);
-        foreach (var (name, path) in sources)
+        await OfTask((string)data["task"]!, async () =>
         {
-            var slot = name == "video" ? data["upload"]!["video"]! : data["upload"]!["files"]![name]!;
-            await PutAsync(slot, path, ct).ConfigureAwait(false);
-        }
+            foreach (var (name, path) in sources)
+            {
+                var slot = name == "video" ? data["upload"]!["video"]! : data["upload"]!["files"]![name]!;
+                await PutAsync(slot, path, ct).ConfigureAwait(false);
+            }
+            return true;
+        }).ConfigureAwait(false);
         return new Upload((string)data["task"]!, (string)data["state"]!, (string?)data["expires_at"]);
     }
 
@@ -267,6 +292,81 @@ public sealed class VubClient
                 onProgress?.Invoke(new Progress(0, "credit_timeout", refusal.Text, null, ""));
                 await Sleep(Seconds(refusal.RetryAfter is > 0 ? refusal.RetryAfter.Value : 1), ct).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>Файл есть и читается.</summary>
+    private static void CheckSource(string name, string path)
+    {
+        if (!File.Exists(path))
+        {
+            throw new FileRejectedException("file not found: " + path, "file_missing", null, name);
+        }
+        try
+        {
+            using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            probe.ReadByte();
+        }
+        catch (Exception cause) when (cause is IOException or UnauthorizedAccessException)
+        {
+            throw Unreadable(path, name, cause);
+        }
+    }
+
+    /// <summary>Ошибка чтения своего файла - не обрыв связи: повтор её не исправит.</summary>
+    private static FileRejectedException Unreadable(string path, string? field, Exception cause) =>
+        new($"the file cannot be read: {path}: {cause.Message}", "file_unreadable", null, field);
+
+    /// <summary>Запоминает ошибку чтения файла: HttpClient вернул бы её как сбой связи.</summary>
+    private sealed class DiskStream(FileStream file) : Stream
+    {
+        public Exception? Failed { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => file.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => file.Length;
+        public override long Position { get => file.Position; set => file.Position = value; }
+        public override long Seek(long offset, SeekOrigin origin) => file.Seek(offset, origin);
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            try
+            {
+                return file.Read(buffer, offset, count);
+            }
+            catch (IOException cause)
+            {
+                Failed = cause;
+                throw;
+            }
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                return await file.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            }
+            catch (IOException cause)
+            {
+                Failed = cause;
+                throw;
+            }
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                file.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 
@@ -291,7 +391,16 @@ public sealed class VubClient
     /// <summary>Одна попытка: причина обрыва (повторить) или null; окончательный отказ - исключением.</summary>
     private async Task<string?> PutOnce(JsonNode slot, string path, CancellationToken ct)
     {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        FileStream file;
+        try
+        {
+            file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        catch (Exception cause) when (cause is IOException or UnauthorizedAccessException)
+        {
+            throw Unreadable(path, null, cause);
+        }
+        await using var stream = new DiskStream(file);
         using var request = new HttpRequestMessage(HttpMethod.Put, (string)slot["url"]!);
         request.Headers.ExpectContinue = false;
         using var content = new StreamContent(stream, 1 << 20);
@@ -317,6 +426,10 @@ public sealed class VubClient
         }
         catch (Exception failure) when (IsNetwork(failure, ct))
         {
+            if (stream.Failed is { } disk)
+            {
+                throw Unreadable(path, null, disk);
+            }
             return failure.Message;
         }
     }
@@ -324,7 +437,7 @@ public sealed class VubClient
     /// <summary>Цена задания после загрузки, без списания.</summary>
     public async Task<Quote> QuoteAsync(string task, CancellationToken ct = default)
     {
-        var (_, d) = await Call("POST", "/quote", new JsonObject { ["task"] = task }, ct).ConfigureAwait(false);
+        var (_, d) = await OfTask(task, () => Call("POST", "/quote", new JsonObject { ["task"] = task }, ct)).ConfigureAwait(false);
         return new Quote((double)d["price"]!, (double)d["reserve"]!, (double)d["balance"]!, (double?)d["remaining"], (bool)d["enough"]!);
     }
 
@@ -334,7 +447,7 @@ public sealed class VubClient
     /// </summary>
     public async Task<Confirmation> ConfirmAsync(string task, CancellationToken ct = default)
     {
-        var (_, d) = await Call("POST", $"/tasks/{task}/confirm", null, ct).ConfigureAwait(false);
+        var (_, d) = await OfTask(task, () => Call("POST", $"/tasks/{task}/confirm", null, ct)).ConfigureAwait(false);
         return new Confirmation((string)d["task"]!, (string)d["state"]!, (double)d["price"]!, (double)d["balance"]!, (int?)d["queue_position"]);
     }
 
@@ -346,11 +459,11 @@ public sealed class VubClient
     }
 
     public async Task<TaskInfo> StatusAsync(string task, CancellationToken ct = default) =>
-        TaskInfo.Of((await Call("GET", $"/tasks/{task}", null, ct).ConfigureAwait(false)).Data);
+        TaskInfo.Of((await OfTask(task, () => Call("GET", $"/tasks/{task}", null, ct)).ConfigureAwait(false)).Data);
 
     /// <summary>
     /// Ждёт готовности. По умолчанию без предела по времени, в том числе в очереди (waiting); timeout - свой срок
-    /// (WaitTimeoutException, задание продолжается). Обрыв связи не ошибка: запросы хода повторяются.
+    /// (WaitTimeoutException, задание продолжается). Обрыв связи и ответы 500-504 не ошибка: запросы хода повторяются.
     /// </summary>
     public async Task<TaskInfo> WaitAsync(string task, Action<Progress>? onProgress = null, TimeSpan? timeout = null, CancellationToken ct = default)
     {
@@ -364,20 +477,25 @@ public sealed class VubClient
             {
                 data = (await Call("GET", $"/tasks/{task}", null, ct, 1).ConfigureAwait(false)).Data;
             }
-            catch (ConnectionLostException)
+            catch (RateLimitedException refused)
+            {
+                await PauseAfterRefusedPoll(refused, deadline, task, ct).ConfigureAwait(false);
+                continue;
+            }
+            // Сбой сервера не теряет оплаченное задание; остальные отказы - ошибкой с номером.
+            catch (VubException failure) when (failure is ConnectionLostException || failure.Status >= 500)
             {
                 lost++;
                 watch.Emit(watch.Percent, "reconnecting", Reconnecting, null);
-                await Pause(Backoff(Math.Min(lost, 6)), deadline, task, ct).ConfigureAwait(false);
+                var delay = Backoff(Math.Min(lost, 6));
+                var floor = _o.MinPollInterval ?? MinPoll;
+                await Pause(failure.Status is not null && floor > delay ? floor : delay, deadline, task, ct).ConfigureAwait(false);
                 continue;
             }
-            catch (RateLimitedException refused)
+            catch (VubException failure)
             {
-                // Опрос чаще раза в 2 секунды: выполнить пожелание сервера (RetryAfter), а не падать.
-                var floor = _o.MinPollInterval ?? MinPoll;
-                var asked = refused.RetryAfter is { } after ? Seconds(after) : TimeSpan.Zero;
-                await Pause(asked > floor ? asked : floor, deadline, task, ct).ConfigureAwait(false);
-                continue;
+                failure.TaskId ??= task;
+                throw;
             }
             lost = 0;
             var current = TaskInfo.Of(data);
@@ -394,6 +512,14 @@ public sealed class VubClient
             var least = _o.MinPollInterval ?? MinPoll;
             await Pause(pause > least ? pause : least, deadline, task, ct).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Опрос чаще раза в 2 секунды: выполнить пожелание сервера (RetryAfter), а не падать.</summary>
+    private Task PauseAfterRefusedPoll(RateLimitedException refused, DateTime? deadline, string task, CancellationToken ct)
+    {
+        var floor = _o.MinPollInterval ?? MinPoll;
+        var asked = refused.RetryAfter is { } after ? Seconds(after) : TimeSpan.Zero;
+        return Pause(asked > floor ? asked : floor, deadline, task, ct);
     }
 
     private static async Task Pause(TimeSpan d, DateTime? deadline, string task, CancellationToken ct)
@@ -415,22 +541,44 @@ public sealed class VubClient
     /// <summary>Скачивает созданное видео в path потоком. Принимает номер готового задания или ссылку из TaskInfo.Url.</summary>
     public async Task<string> DownloadAsync(string taskOrUrl, string path, CancellationToken ct = default)
     {
-        var link = taskOrUrl;
-        if (!taskOrUrl.StartsWith("http://", StringComparison.Ordinal) && !taskOrUrl.StartsWith("https://", StringComparison.Ordinal))
+        if (taskOrUrl.StartsWith("http://", StringComparison.Ordinal) || taskOrUrl.StartsWith("https://", StringComparison.Ordinal))
         {
-            var current = await StatusAsync(taskOrUrl, ct).ConfigureAwait(false);
-            if (current.State != "done" || current.Url is null)
-            {
-                throw new VubException("the video is not ready: " + current.State, "not_ready", null, null, null, taskOrUrl);
-            }
-            link = current.Url;
+            return await Save(taskOrUrl, path, ct).ConfigureAwait(false);
         }
+        TaskInfo current;
+        while (true)
+        {
+            try
+            {
+                current = await StatusAsync(taskOrUrl, ct).ConfigureAwait(false);
+                break;
+            }
+            catch (RateLimitedException refused)
+            {
+                // Сразу после WaitAsync этот запрос статуса идёт раньше, чем разрешает сервер.
+                await PauseAfterRefusedPoll(refused, null, taskOrUrl, ct).ConfigureAwait(false);
+            }
+        }
+        if (current.State != "done" || current.Url is null)
+        {
+            throw new VubException("the video is not ready: " + current.State, "not_ready", null, null, null, taskOrUrl);
+        }
+        return await OfTask(taskOrUrl, () => Save(current.Url, path, ct)).ConfigureAwait(false);
+    }
+
+    /// <summary>Скачивание по ссылке с повторами.</summary>
+    private async Task<string> Save(string link, string path, CancellationToken ct)
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         for (var attempt = 1; ; attempt++)
         {
             try
             {
                 using var reply = await _http.GetAsync(link, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if ((int)reply.StatusCode >= 500)
+                {
+                    throw new HttpRequestException($"HTTP {(int)reply.StatusCode}");
+                }
                 if ((int)reply.StatusCode >= 400)
                 {
                     throw new VubException($"download refused: HTTP {(int)reply.StatusCode}", $"download_{(int)reply.StatusCode}", (int)reply.StatusCode);
@@ -456,27 +604,36 @@ public sealed class VubClient
     /// <summary>Отмена одного задания; повтор даёт те же значения. Refunded - возвращённые кредиты.</summary>
     public async Task<Cancelled> CancelAsync(string task, CancellationToken ct = default)
     {
-        var (_, d) = await Call("POST", $"/tasks/{task}/cancel", null, ct).ConfigureAwait(false);
+        var (_, d) = await OfTask(task, () => Call("POST", $"/tasks/{task}/cancel", null, ct)).ConfigureAwait(false);
         return new Cancelled((string)d["task"]!, (string)d["state"]!, (double)d["refunded"]!, (double)d["balance"]!);
     }
 
     /// <summary>
     /// Отмена пачкой: до 100 номеров за запрос, длинный список библиотека делит сама. Отказ по номеру (not_found) - в
     /// CancelItem.Error, а не исключение. Возвращает результаты по номерам и баланс после последней пачки.
+    /// Отказ запроса очередной пачки - исключение; результаты уже отменённых заданий - в его Items.
     /// </summary>
     public async Task<(IReadOnlyList<CancelItem> Items, double Balance)> CancelManyAsync(IEnumerable<string> tasks, CancellationToken ct = default)
     {
         var items = new List<CancelItem>();
         var balance = 0.0;
-        foreach (var batch in tasks.Chunk(Batch))
+        try
         {
-            var body = new JsonObject { ["tasks"] = new JsonArray(batch.Select(t => (JsonNode)JsonValue.Create(t)!).ToArray()) };
-            var (_, d) = await Call("POST", "/tasks/cancel", body, ct).ConfigureAwait(false);
-            foreach (var row in d["results"]!.AsArray())
+            foreach (var batch in tasks.Chunk(Batch))
             {
-                items.Add(new CancelItem((string)row!["task"]!, (string?)row["state"], (double?)row["refunded"] ?? 0, (string?)row["error"]?["code"]));
+                var body = new JsonObject { ["tasks"] = new JsonArray(batch.Select(t => (JsonNode)JsonValue.Create(t)!).ToArray()) };
+                var (_, d) = await Call("POST", "/tasks/cancel", body, ct).ConfigureAwait(false);
+                foreach (var row in d["results"]!.AsArray())
+                {
+                    items.Add(new CancelItem((string)row!["task"]!, (string?)row["state"], (double?)row["refunded"] ?? 0, (string?)row["error"]?["code"]));
+                }
+                balance = (double?)d["balance"] ?? 0;
             }
-            balance = (double?)d["balance"] ?? 0;
+        }
+        catch (VubException failure)
+        {
+            failure.Items = items;
+            throw;
         }
         return (items, balance);
     }
@@ -486,8 +643,11 @@ public sealed class VubClient
     /// <summary>
     /// Создаёт видео из череды файлов (список или перечисление любой длины). Одновременно идёт не больше concurrency
     /// заданий (по умолчанию 100 - пул потоков аккаунта); файлы берутся по одному, память от числа файлов не растёт.
-    /// Итоги отдаются по мере готовности. Ошибка файла - в Outcome.Error. Выход из цикла останавливает выдачу новых
-    /// заданий, идущие дождутся конца.
+    /// Итоги отдаются по мере готовности. Ошибка файла - в Outcome.Error, номер задания - в Outcome.Error.TaskId. Выход из
+    /// цикла останавливает выдачу новых заданий, идущие дождутся конца.
+    /// Отказ по пределу (rate_limited, too_many_uploads) - не ошибка файла: библиотека
+    /// ждёт срок сервера и повторяет тот же шаг, новые файлы на это время не берёт. Функция onProgress получает
+    /// состояние rate_limited. Выход из цикла и отмена ct прерывают это ожидание.
     /// </summary>
     public async IAsyncEnumerable<Outcome> CreateManyAsync(
         IEnumerable<string> files,
@@ -500,22 +660,43 @@ public sealed class VubClient
         var pending = new HashSet<Task<Outcome>>();
         using var source = files.GetEnumerator();
         var ended = false;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var gate = new Gate(stop.Token);
         try
         {
             while (true)
             {
-                while (!ended && pending.Count < limit)
+                while (!ended && pending.Count < limit && gate.Left == TimeSpan.Zero)
                 {
                     if (!source.MoveNext())
                     {
                         ended = true;
                         break;
                     }
-                    pending.Add(One(source.Current, timeout, onProgress, ct));
+                    pending.Add(One(source.Current, gate, timeout, onProgress, ct));
                 }
                 if (pending.Count == 0)
                 {
-                    yield break;
+                    if (ended)
+                    {
+                        yield break;
+                    }
+                    await gate.Wait().ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    continue;
+                }
+                if (!ended && gate.Left > TimeSpan.Zero)
+                {
+                    // Срок паузы вышел - снова берутся файлы, не дожидаясь конца идущих.
+                    using var reopened = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                    var open = Task.Delay(gate.Left, reopened.Token);
+                    var first = await Task.WhenAny(pending.Append(open)).ConfigureAwait(false);
+                    await reopened.CancelAsync().ConfigureAwait(false);
+                    if (first == open)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        continue;
+                    }
                 }
                 var finished = await Task.WhenAny(pending).ConfigureAwait(false);
                 pending.Remove(finished);
@@ -524,19 +705,95 @@ public sealed class VubClient
         }
         finally
         {
+            await stop.CancelAsync().ConfigureAwait(false);
             await Task.WhenAll(pending.Select(p => p.ContinueWith(_ => { }, TaskScheduler.Default))).ConfigureAwait(false);
         }
     }
 
-    private async Task<Outcome> One(string path, TimeSpan? timeout, Action<Progress>? onProgress, CancellationToken ct)
+    private async Task<Outcome> One(string path, Gate gate, TimeSpan? timeout, Action<Progress>? onProgress, CancellationToken ct)
     {
         try
         {
-            return new Outcome(path, await CreateAndWaitAsync(path, new CreateOptions { OnProgress = onProgress, Timeout = timeout }, ct).ConfigureAwait(false), null);
+            var options = new CreateOptions { OnProgress = onProgress, Timeout = timeout };
+            var upload = await Through(gate, () => UploadAsync(path, options, ct), onProgress, "").ConfigureAwait(false);
+            await Through(gate, () => ConfirmAsync(upload.Id, ct), onProgress, upload.Id).ConfigureAwait(false);
+            return new Outcome(path, await WaitAsync(upload.Id, onProgress, timeout, ct).ConfigureAwait(false), null);
         }
         catch (VubException failure)
         {
             return new Outcome(path, null, failure);
+        }
+    }
+
+    /// <summary>Шаг череды через общую паузу: отказ по пределу ждёт срок сервера и повторяет тот же шаг.</summary>
+    private async Task<T> Through<T>(Gate gate, Func<Task<T>> step, Action<Progress>? onProgress, string task)
+    {
+        RateLimitedException? refusal = null;
+        while (true)
+        {
+            if (!await gate.Wait().ConfigureAwait(false))
+            {
+                throw refusal ?? new RateLimitedException("the run was stopped during the pause of the limit", "rate_limited", null, null, null) { TaskId = task.Length > 0 ? task : null };
+            }
+            try
+            {
+                return await step().ConfigureAwait(false);
+            }
+            catch (RateLimitedException refused)
+            {
+                refusal = refused;
+                var pause = Seconds(refused.RetryAfter is > 0 ? refused.RetryAfter.Value : LimitPause);
+                gate.Hold(pause > _o.RetryDelay ? pause : _o.RetryDelay);
+                onProgress?.Invoke(new Progress(0, "rate_limited", refused.Text, null, task));
+            }
+        }
+    }
+
+    /// <summary>Общая пауза череды после отказа по пределу: пока срок сервера не вышел, новые файлы не берутся и шаги ждут.</summary>
+    private sealed class Gate(CancellationToken stop)
+    {
+        private readonly object _lock = new();
+        private DateTime _until = DateTime.MinValue;
+
+        public TimeSpan Left
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    var left = _until - DateTime.UtcNow;
+                    return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+                }
+            }
+        }
+
+        public void Hold(TimeSpan pause)
+        {
+            lock (_lock)
+            {
+                var next = DateTime.UtcNow + pause;
+                if (next > _until)
+                {
+                    _until = next;
+                }
+            }
+        }
+
+        /// <summary>Ждёт конца паузы. false - ожидание прервано остановкой череды.</summary>
+        public async Task<bool> Wait()
+        {
+            while (Left is var left && left > TimeSpan.Zero)
+            {
+                try
+                {
+                    await Task.Delay(left, stop).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

@@ -53,7 +53,7 @@ JsonObject ErrorOf(VubException e)
     var timeout = e as CreditTimeoutException;
     return new JsonObject
     {
-        ["kind"] = e.Kind, ["code"] = e.Code, ["status"] = e.Status, ["message"] = e.Text, ["field"] = e.Field,
+        ["kind"] = e.Kind, ["items_done"] = e.Items.Count, ["code"] = e.Code, ["status"] = e.Status, ["message"] = e.Text, ["field"] = e.Field,
         ["retry_after"] = Num(e.RetryAfter), ["task"] = e.TaskId, ["state"] = (e as TaskFailedException)?.State,
         ["price"] = Num(credits?.Price), ["balance"] = Num(credits?.Balance), ["remaining"] = Num(credits?.Remaining),
         ["lifted_by_top_up"] = credits?.LiftedByTopUp ?? timeout?.LiftedByTopUp,

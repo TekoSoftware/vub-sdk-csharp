@@ -9,7 +9,7 @@
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <PackageId>Vub.Video</PackageId>
     <Version>0.1.0</Version>
-    <Description>Клиент публичного API Video Unique Booster (категория «Видео»): создать видео и дождаться готовности. Без зависимостей.</Description>
+    <Description>Клиент публичного API Video Unique Booster: создать видео и дождаться готовности. Без зависимостей.</Description>
     <Authors>Video Unique Booster</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

@@ -26,17 +26,20 @@ public class VubException : Exception
     public string? Field { get; }
     /// <summary>Срок до новой попытки в секундах.</summary>
     public double? RetryAfter { get; }
-    public string? TaskId { get; }
+    /// <summary>Номер задания: есть у любой ошибки после его выдачи.</summary>
+    public string? TaskId { get; internal set; }
+    /// <summary>Отмена пачкой, оборванная ошибкой: результаты уже сделанных отмен.</summary>
+    public IReadOnlyList<CancelItem> Items { get; internal set; } = [];
 }
 
-/// <summary>Ключ не указан или сервер его не принял.</summary>
+/// <summary>API-ключ не указан или сервер его не принял.</summary>
 public class InvalidKeyException(string text, string code = "", int? status = null, string? field = null, double? retryAfter = null)
     : VubException(text, code, status, field, retryAfter)
 {
     public override string Kind => "invalid_key";
 }
 
-/// <summary>У ключа нет права на метод или доступ к API закрыт.</summary>
+/// <summary>У API-ключа нет права на метод или доступ к API закрыт.</summary>
 public class AccessDeniedException(string text, string code = "", int? status = null, string? field = null, double? retryAfter = null)
     : VubException(text, code, status, field, retryAfter)
 {
@@ -58,7 +61,7 @@ public class InsufficientCreditsException(string text, string code, int? status,
     public bool LiftedByTopUp { get; init; } = true;
 }
 
-/// <summary>Суточный предел ключа исчерпан (Remaining); пополнение не помогает.</summary>
+/// <summary>Суточный предел API-ключа исчерпан (Remaining); пополнение не помогает.</summary>
 public class DailyLimitException(string text, string code, int? status, string? field, double? retryAfter)
     : InsufficientCreditsException(text, code, status, field, retryAfter)
 {
