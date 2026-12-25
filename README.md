@@ -47,7 +47,7 @@ Console.WriteLine(task.Url);
 
 ## Методы
 
-Цепочка методов проходит весь путь по шагам: `UploadAsync` -> `QuoteAsync` -> `ConfirmAsync` -> `WaitAsync` -> `DownloadAsync`. Метод `CreateAndWaitAsync` объединяет эти шаги в один вызов. Остальные методы вспомогательные: `CreateAsync`, `CreateManyAsync`, `StatusAsync`, `CancelAsync`, `CancelManyAsync`, `BalanceAsync`.
+Цепочка методов проходит весь путь по шагам: `UploadAsync` -> `QuoteAsync` -> `ConfirmAsync` -> `WaitAsync` -> `DownloadAsync`. Метод `CreateAndWaitAsync` объединяет эти шаги в один вызов. Остальные методы вспомогательные: `CreateAsync`, `CreateManyAsync`, `StatusAsync`, `CancelAsync`, `CancelManyAsync`, `BalanceAsync`, `ProjectsAsync`.
 
 | Метод | Что делает | Когда нужен |
 |---|---|---|
@@ -63,6 +63,7 @@ Console.WriteLine(task.Url);
 | `CancelAsync` | Отменяет одно задание. Возвращает состояние задания, возвращенные кредиты (`refunded`) и баланс. | Нужно отменить одно задание и вернуть кредиты. |
 | `CancelManyAsync` | Отменяет список заданий: список длиннее 100 номеров библиотека делит на запросы сама. Возвращает результат по каждому номеру и баланс. | Нужно отменить несколько заданий сразу. |
 | `BalanceAsync` | Возвращает свободные кредиты и остаток суточного предела API-ключа (`remaining`; пусто, если предела нет). | Нужно узнать, хватит ли кредитов, до загрузки. |
+| `ProjectsAsync` | Возвращает проекты аккаунта: номер (`number`) и название (`name`) каждого, не более 100. | Нужно узнать номер проекта для параметра `project`. |
 
 ## Поведение, одинаковое во всех языках
 

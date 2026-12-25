@@ -239,6 +239,13 @@ public sealed class VubClient
 
     // --- шаги -------------------------------------------------------------------------------------------------
 
+    /// <summary>Проекты аккаунта (не более 100): номер и название каждого.</summary>
+    public async Task<IReadOnlyList<ProjectInfo>> ProjectsAsync(CancellationToken ct = default)
+    {
+        var (_, d) = await Call("GET", "/projects", null, ct).ConfigureAwait(false);
+        return d["projects"]!.AsArray().Select(p => new ProjectInfo((int)p!["number"]!, (string)p["name"]!)).ToList();
+    }
+
     /// <summary>Свободные кредиты и остаток суточного предела API-ключа (Remaining; null - предела нет).</summary>
     public async Task<Balance> BalanceAsync(CancellationToken ct = default)
     {

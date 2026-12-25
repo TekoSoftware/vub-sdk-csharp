@@ -109,6 +109,12 @@ async Task<JsonNode?> Run(JsonNode op)
                 ["items"] = new JsonArray(items.Select(i => (JsonNode)new JsonObject { ["task"] = i.Id, ["state"] = i.State, ["refunded"] = i.Refunded, ["error"] = i.Error }).ToArray()),
                 ["balance"] = balance,
             };
+        case "projects":
+            var projects = await client.ProjectsAsync();
+            return new JsonObject
+            {
+                ["projects"] = new JsonArray(projects.Select(p => (JsonNode)new JsonObject { ["number"] = p.Number, ["name"] = p.Name }).ToArray()),
+            };
         case "balance":
             var b = await client.BalanceAsync();
             return new JsonObject { ["balance"] = b.Amount, ["remaining"] = Num(b.Remaining) };

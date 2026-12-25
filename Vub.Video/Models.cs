@@ -38,6 +38,9 @@ public sealed record TaskInfo(
         (string?)d["reason"]?["code"], (string?)d["reason"]?["text"], (double?)d["retry_after"]);
 }
 
+/// <summary>Проект аккаунта: Number передаётся в свойстве Project настроек, Name - название проекта.</summary>
+public sealed record ProjectInfo(int Number, string Name);
+
 public sealed record Balance(double Amount, double? Remaining);
 
 public sealed record Cancelled(string Id, string State, double Refunded, double Balance);
